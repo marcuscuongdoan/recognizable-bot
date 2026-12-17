@@ -32,7 +32,7 @@ def ask_gemini(question: str) -> str:
     from google.genai import types
     client = genai.Client(api_key=os.getenv("GEMINI_API_KEY") or os.getenv("API_KEY"))
     resp = client.models.generate_content(
-        model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash-lite"),
+        model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"),
         contents=question,
         config=types.GenerateContentConfig(
             system_instruction=SYSTEM_PROMPT,
