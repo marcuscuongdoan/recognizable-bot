@@ -1,0 +1,6 @@
+.env
+.git
+articles/
+__pycache__/
+tests/
+last_run.json

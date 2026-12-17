@@ -1,0 +1,6 @@
+.env
+.venv
+articles/
+__pycache__/
+last_run.json
+.pytest_cache/
