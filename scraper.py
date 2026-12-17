@@ -108,7 +108,8 @@ def to_article(raw: dict) -> Article:
     body_md = html_to_markdown(raw["body"])
     title = raw["title"].strip()
     url = raw["html_url"]
-    markdown = f"# {title}\n\nArticle URL: {url}\n\n{body_md}\n"
+    # URL at the top AND bottom so the first and last chunk of long articles both carry it
+    markdown = f"# {title}\n\nArticle URL: {url}\n\n{body_md}\n\nArticle URL: {url}\n"
     return Article(id=raw["id"], title=title, url=url, slug=slugify(url),
                    updated_at=raw.get("updated_at", ""), markdown=markdown)
 

@@ -4,7 +4,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from scraper import html_to_markdown, slugify, to_article  # noqa: E402
-from uploader import estimate_chunks, plan_delta  # noqa: E402
+from uploader import estimate_chunks, plan_delta, sync  # noqa: E402
 
 HTML = """
 <h2>Add a YouTube video</h2>
@@ -42,8 +42,8 @@ def _article(i, body):
 
 def test_plan_delta():
     a, b, c = _article(1, "<p>a</p>"), _article(2, "<p>b</p>"), _article(3, "<p>c</p>")
-    remote = {"2": {"file_id": "f2", "content_hash": b.content_hash},
-              "3": {"file_id": "f3", "content_hash": "old"}}
+    remote = {"2": {"ref": "f2", "content_hash": b.content_hash},
+              "3": {"ref": "f3", "content_hash": "old"}}
     plan = plan_delta([a, b, c], remote)
     assert [x.id for x in plan.added] == [1]
     assert [x.id for x in plan.skipped] == [2]
@@ -61,3 +61,41 @@ def test_one_column_table_becomes_blockquote():
                           "<table><tr><td>a</td><td>b</td></tr></table>")
     assert "> **NOTE**" in md and "> Files in Trash" in md
     assert "| a | b |" in md                                  # real tables stay tables
+
+
+class FakeStore:
+    store_id = "fake"
+
+    def __init__(self, remote):
+        self.remote, self.uploaded, self.removed = remote, [], []
+
+    def remote_index(self):
+        return self.remote
+
+    def upload_many(self, articles):
+        self.uploaded += [a.id for a in articles]
+
+    def remove(self, ref):
+        self.removed.append(ref)
+
+
+def test_sync_uploads_only_delta_and_replaces_changed():
+    a, b, c = _article(1, "<p>a</p>"), _article(2, "<p>b</p>"), _article(3, "<p>c2</p>")
+    store = FakeStore({"2": {"ref": "f2", "content_hash": b.content_hash},
+                       "3": {"ref": "f3", "content_hash": "old"}})
+    result = sync(store, [a, b, c])
+    assert store.uploaded == [1, 3] and store.removed == ["f3"]
+    assert (result["added"], result["updated"], result["skipped"]) == (1, 1, 1)
+
+
+def test_gemini_remote_index_reads_custom_metadata():
+    from types import SimpleNamespace as NS
+    from gemini_store import GeminiStore
+
+    doc = NS(name="fileSearchStores/s/documents/d1", state="STATE_ACTIVE",
+             custom_metadata=[NS(key="article_id", string_value="7"),
+                              NS(key="content_hash", string_value="h")])
+    store = GeminiStore.__new__(GeminiStore)
+    store.store_id = "fileSearchStores/s"
+    store.client = NS(file_search_stores=NS(documents=NS(list=lambda **kw: [doc])))
+    assert store.remote_index() == {"7": {"ref": doc.name, "content_hash": "h"}}

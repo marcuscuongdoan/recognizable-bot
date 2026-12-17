@@ -1,40 +1,36 @@
-"""Sync Markdown articles into an OpenAI Vector Store, uploading only the delta.
+"""Provider-independent delta sync: decide what to upload, then let a store do it.
 
-State lives in the vector store itself: every file carries attributes
-{article_id, content_hash}, so the daily job needs no database or volume.
+Each store keeps {article_id, content_hash} as metadata on every document, so the
+daily job needs no database or volume: the knowledge base itself is the state.
 """
 from __future__ import annotations
 
 import logging
 import math
 from dataclasses import dataclass, field
-
-import tiktoken
-from openai import OpenAI
+from typing import Protocol
 
 from scraper import Article
 
 log = logging.getLogger(__name__)
 
-# Help Center articles are short and split into H2/H3 sections, so smaller chunks
-# keep one sub-topic per chunk; the overlap keeps steps that straddle a boundary.
-MAX_CHUNK_TOKENS = 600
-CHUNK_OVERLAP_TOKENS = 150
-CHUNKING_STRATEGY = {
-    "type": "static",
-    "static": {"max_chunk_size_tokens": MAX_CHUNK_TOKENS,
-               "chunk_overlap_tokens": CHUNK_OVERLAP_TOKENS},
-}
+# Help Center articles are short and split into H2/H3 steps, so ~500-token chunks keep
+# one sub-topic per chunk; the overlap keeps steps that straddle a boundary together.
+# Same values for both providers so results are comparable.
+MAX_CHUNK_TOKENS = 512
+CHUNK_OVERLAP_TOKENS = 128
+
 
 def count_tokens(text: str) -> int:
     try:
+        import tiktoken
         return len(tiktoken.get_encoding("o200k_base").encode(text))
-    except Exception:  # encoding file not downloadable (offline): ~4 chars per token
+    except Exception:  # tiktoken missing or offline: ~4 chars per token
         return math.ceil(len(text) / 4)
 
 
 def estimate_chunks(text: str) -> int:
-    """Same sliding window as the static strategy (the API doesn't report chunk counts)."""
+    """Same sliding window as the chunker (neither API reports chunk counts)."""
     n = count_tokens(text)
     if n <= MAX_CHUNK_TOKENS:
         return 1
@@ -42,79 +38,51 @@ def estimate_chunks(text: str) -> int:
     return 1 + math.ceil((n - MAX_CHUNK_TOKENS) / step)
 
 
+def metadata_for(a: Article) -> dict[str, str]:
+    return {"article_id": str(a.id), "content_hash": a.content_hash,
+            "url": a.url, "updated_at": a.updated_at}
+
+
+class KnowledgeStore(Protocol):
+    store_id: str
+
+    def remote_index(self) -> dict[str, dict]:
+        """article_id -> {"ref": <provider doc id>, "content_hash": str}"""
+
+    def upload_many(self, articles: list[Article]) -> None: ...
+
+    def remove(self, ref: str) -> None: ...
+
+
 @dataclass
 class Plan:
     added: list[Article] = field(default_factory=list)
-    updated: list[tuple[Article, str]] = field(default_factory=list)  # (article, old file_id)
+    updated: list[tuple[Article, str]] = field(default_factory=list)  # (article, old ref)
     skipped: list[Article] = field(default_factory=list)
 
 
 def plan_delta(articles: list[Article], remote: dict[str, dict]) -> Plan:
-    """remote: article_id -> {"file_id", "content_hash"} currently in the store."""
     plan = Plan()
     for a in articles:
         existing = remote.get(str(a.id))
         if existing is None:
             plan.added.append(a)
         elif existing["content_hash"] != a.content_hash:
-            plan.updated.append((a, existing["file_id"]))
+            plan.updated.append((a, existing["ref"]))
         else:
             plan.skipped.append(a)
     return plan
 
 
-class VectorStoreSync:
-    def __init__(self, client: OpenAI, vector_store_id: str):
-        self.client = client
-        self.vs_id = vector_store_id
-
-    @classmethod
-    def get_or_create(cls, client: OpenAI, vector_store_id: str | None, name: str):
-        if not vector_store_id:
-            vs = client.vector_stores.create(name=name)
-            log.info("Created vector store %s — set VECTOR_STORE_ID=%s", vs.id, vs.id)
-            vector_store_id = vs.id
-        return cls(client, vector_store_id)
-
-    def remote_index(self) -> dict[str, dict]:
-        index: dict[str, dict] = {}
-        for f in self.client.vector_stores.files.list(vector_store_id=self.vs_id, limit=100):
-            attrs = f.attributes or {}
-            if "article_id" in attrs:
-                index[str(attrs["article_id"])] = {"file_id": f.id,
-                                                   "content_hash": attrs.get("content_hash", "")}
-        return index
-
-    def upload(self, a: Article) -> int:
-        file = self.client.files.create(file=(a.filename, a.markdown.encode("utf-8")),
-                                        purpose="assistants")
-        self.client.vector_stores.files.create(
-            vector_store_id=self.vs_id,
-            file_id=file.id,
-            attributes={"article_id": str(a.id), "content_hash": a.content_hash,
-                        "url": a.url, "updated_at": a.updated_at},
-            chunking_strategy=CHUNKING_STRATEGY,
-        )
-        result = self.client.vector_stores.files.poll(file.id, vector_store_id=self.vs_id)
-        if result.status != "completed":
-            raise RuntimeError(f"Embedding failed for {a.filename}: {result.last_error}")
-        return estimate_chunks(a.markdown)
-
-    def remove(self, file_id: str) -> None:
-        self.client.vector_stores.files.delete(file_id, vector_store_id=self.vs_id)
-        self.client.files.delete(file_id)
-
-    def sync(self, articles: list[Article]) -> dict:
-        plan = plan_delta(articles, self.remote_index())
-        chunks = 0
-        for a in plan.added:
-            chunks += self.upload(a)
-            log.info("added    %s", a.filename)
-        for a, old_id in plan.updated:
-            chunks += self.upload(a)      # upload first so the doc is never missing
-            self.remove(old_id)
-            log.info("updated  %s", a.filename)
-        return {"added": len(plan.added), "updated": len(plan.updated),
-                "skipped": len(plan.skipped),
-                "files_embedded": len(plan.added) + len(plan.updated),
-                "chunks_embedded": chunks}
+def sync(store: KnowledgeStore, articles: list[Article]) -> dict:
+    plan = plan_delta(articles, store.remote_index())
+    log.info("delta: %d new, %d changed, %d unchanged",
+             len(plan.added), len(plan.updated), len(plan.skipped))
+    to_upload = plan.added + [a for a, _ in plan.updated]
+    store.upload_many(to_upload)        # upload first so no article is ever missing
+    for a, old_ref in plan.updated:
+        store.remove(old_ref)
+        log.info("updated  %s", a.filename)
+    return {"added": len(plan.added), "updated": len(plan.updated),
+            "skipped": len(plan.skipped), "files_embedded": len(to_upload),
+            "chunks_embedded": sum(estimate_chunks(a.markdown) for a in to_upload)}
