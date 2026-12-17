@@ -11,10 +11,18 @@ jobs:
       - run: docker build -t optibot-sync .
       - name: Scrape and upload delta
         run: |
-          docker run --name job -e API_KEY="${{ secrets.OPENAI_API_KEY }}" \
-            -e VECTOR_STORE_ID="${{ secrets.VECTOR_STORE_ID }}" optibot-sync main.py 2>&1 | tee job.log
-          docker cp job:/app/last_run.json . || true
-      - uses: actions/upload-artifact@v4
+          docker run --name job \
+            -e PROVIDER="${{ vars.PROVIDER || 'gemini' }}" \
+            -e OPENAI_API_KEY="${{ secrets.OPENAI_API_KEY }}" \
+            -e VECTOR_STORE_ID="${{ secrets.VECTOR_STORE_ID }}" \
+            -e GEMINI_API_KEY="${{ secrets.GEMINI_API_KEY }}" \
+            -e GEMINI_STORE="${{ secrets.GEMINI_STORE }}" \
+            optibot-sync main.py 2>&1 | tee job.log
+          exit ${PIPESTATUS[0]}
+      - if: always()
+        run: docker cp job:/app/last_run.json . || true
+      - if: always()
+        uses: actions/upload-artifact@v4
         with:
           name: last-run
           path: |
